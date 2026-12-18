@@ -10,6 +10,7 @@ sensor_anomaly_config.cpp
 rs232_runtime.cpp
 modbus_runtime.cpp
 deviceprocess.cpp
+runtime_health.cpp
 
 )
 

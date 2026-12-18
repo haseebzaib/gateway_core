@@ -37,7 +37,10 @@ namespace module::ipc
             tcpSocket(tcpSocket &&other) noexcept;
             tcpSocket &operator=(tcpSocket &&other) noexcept;
 
-            bool start_server(std::uint16_t port);
+            // Binds to bindAddress only. Default loopback: the hub runs on the
+            // same device, and nothing else on the network should be able to
+            // push configuration into gateway_core.
+            bool start_server(std::uint16_t port, std::string_view bindAddress = "127.0.0.1");
             bool connect_to(std::string_view ip, std::uint16_t port);
             state get_state();
             int poll_once(int timeout_ms);
@@ -57,6 +60,11 @@ namespace module::ipc
             bool is_connected();
             void close();
 
+            // Bytes queued for the peer but not yet written to the kernel.
+            std::size_t pending_tx_bytes() const;
+            // Reason for the last start_server() failure, for the caller to log once.
+            const std::string& last_error() const { return lastError_; }
+
         private:
             bool create_socket();
             bool set_non_blocking(int fd);
@@ -73,6 +81,7 @@ namespace module::ipc
             std::array<std::uint8_t, 100000> rx_buffer_;
             std::size_t rx_size = 0;
             std::size_t rx_pos =0;
+            std::string lastError_ {};
         };
 
     

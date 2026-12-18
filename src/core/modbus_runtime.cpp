@@ -1,4 +1,5 @@
 #include "gateway/core/modbus_runtime.hpp"
+#include "gateway/core/runtime_health.hpp"
 #include "spdlog/spdlog.h"
 #include <algorithm>
 #include <chrono>
@@ -129,60 +130,108 @@ namespace core::sensorprocess
         auto nextConnect = std::chrono::steady_clock::now();
         auto nextPoll = nextConnect;
 
+        // Field rule: log when the state CHANGES, never once per retry/poll.
+        // A device that is unreachable for a week must leave a couple of
+        // lines in the journal, not 300,000.
+        enum class linkState { unknown, connected, unreachable };
+        linkState link = linkState::unknown;
+        std::string lastConnectError;
+        bool pollFailing = false;
+        std::string lastPollErrors;
+        core::health::failureLog loopLog(sourceType + " " + sourceId + " worker");
+
+        const auto describe_errors = [&client]() {
+            std::string text;
+            for (const auto& error : client.last_errors())
+            {
+                if (!text.empty()) text += "; ";
+                text += error.name + "@" + std::to_string(error.source.address) + ": " + error.message;
+            }
+            return text;
+        };
+
         while (!stopToken.stop_requested())
         {
-            const auto now = std::chrono::steady_clock::now();
-            if (!client.is_connected())
+            try
             {
-                if (now >= nextConnect)
+                const auto now = std::chrono::steady_clock::now();
+                if (!client.is_connected())
                 {
-                    if (connect(client))
+                    if (now >= nextConnect)
                     {
-                        SPDLOG_INFO("{} {} worker connected", sourceType, sourceId);
-                        nextPoll = std::chrono::steady_clock::now();
+                        if (connect(client))
+                        {
+                            SPDLOG_INFO("{} {} connected{}", sourceType, sourceId,
+                                link == linkState::unreachable ? " (recovered)" : "");
+                            link = linkState::connected;
+                            lastConnectError.clear();
+                            nextPoll = std::chrono::steady_clock::now();
+                        }
+                        else
+                        {
+                            const std::string& error = client.last_connect_error();
+                            if (link != linkState::unreachable || error != lastConnectError)
+                                SPDLOG_WARN("{} {} unreachable: {} (retrying every {} s)",
+                                    sourceType, sourceId, error, reconnectDelay.count());
+                            link = linkState::unreachable;
+                            lastConnectError = error;
+                            protocol_.send_modbus_status(sourceType, sourceId, "disconnected", "connection failed");
+                            nextConnect = std::chrono::steady_clock::now() + reconnectDelay;
+                        }
+                    }
+                }
+                else if (now >= nextPoll)
+                {
+                    std::vector<module::modbus::sample> samples;
+                    const bool success = client.poll(samples);
+
+                    if (success)
+                    {
+                        if (pollFailing)
+                            SPDLOG_INFO("{} {} all registers reading again", sourceType, sourceId);
+                        pollFailing = false;
+                        lastPollErrors.clear();
+                        if (spdlog::should_log(spdlog::level::debug))
+                        {
+                            std::ostringstream summary;
+                            for (const auto& sample : samples)
+                                summary << ' ' << sample.name << '=' << sample.value << sample.unit;
+                            SPDLOG_DEBUG("{} {} poll ok samples={}{}", sourceType, sourceId, samples.size(), summary.str());
+                        }
                     }
                     else
                     {
-                        protocol_.send_modbus_status(sourceType, sourceId, "disconnected", "connection failed");
+                        const std::string errors = describe_errors();
+                        if (!pollFailing || errors != lastPollErrors)
+                            SPDLOG_WARN("{} {} register read failed: {}", sourceType, sourceId, errors);
+                        pollFailing = true;
+                        lastPollErrors = errors;
+                    }
+
+                    protocol_.send_modbus_samples(sourceType, sourceId, samples, client.last_errors(), success);
+                    if (success)
+                    {
+                        evaluate_anomalies(sourceType, sourceId, samples);
+                    }
+                    if (client.connection_lost())
+                    {
+                        SPDLOG_WARN("{} {} connection lost; reconnecting", sourceType, sourceId);
+                        client.disconnect();
+                        link = linkState::unknown;
                         nextConnect = std::chrono::steady_clock::now() + reconnectDelay;
                     }
+                    nextPoll = std::chrono::steady_clock::now() + pollInterval;
                 }
+                loopLog.ok();
             }
-            else if (now >= nextPoll)
+            catch (const std::exception& exception)
             {
-                std::vector<module::modbus::sample> samples;
-                const bool success = client.poll(samples);
-
-                if (success)
-                {
-                    std::ostringstream summary;
-                    for (const auto& sample : samples)
-                    {
-                        summary << ' ' << sample.name << '=' << sample.value << sample.unit;
-                    }
-                    SPDLOG_INFO("{} {} poll ok samples={}{}", sourceType, sourceId, samples.size(), summary.str());
-                }
-                else
-                {
-                    for (const auto& error : client.last_errors())
-                    {
-                        SPDLOG_WARN("{} {} poll failed register={} address={} error={}",
-                            sourceType, sourceId, error.name, error.source.address, error.message);
-                    }
-                }
-
-                protocol_.send_modbus_samples(sourceType, sourceId, samples, client.last_errors(), success);
-                SPDLOG_INFO("{} {} forwarded {} sample(s) to hub (ok={})", sourceType, sourceId, samples.size(), success);
-                if (success)
-                {
-                    evaluate_anomalies(sourceType, sourceId, samples);
-                }
-                if (client.connection_lost())
-                {
-                    client.disconnect();
-                    nextConnect = std::chrono::steady_clock::now() + reconnectDelay;
-                }
-                nextPoll = std::chrono::steady_clock::now() + pollInterval;
+                // Contain anything thrown by decoding, detectors or allocation to
+                // this one connection: drop it and reconnect after a back-off.
+                loopLog.failed(exception.what());
+                client.disconnect();
+                link = linkState::unknown;
+                nextConnect = std::chrono::steady_clock::now() + reconnectDelay;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }

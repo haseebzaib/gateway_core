@@ -83,6 +83,7 @@ namespace core::sensorprocess
     void rs232Runtime::apply(const rs232Config& config)
     {
         stop();
+        restartPending_ = false;
         config_ = config;
         if (!config_.enabled)
         {
@@ -126,6 +127,44 @@ namespace core::sensorprocess
 
     void rs232Runtime::loop()
     {
+        constexpr auto kRestartDelay = std::chrono::seconds(5);
+        if (restartPending_)
+        {
+            if (std::chrono::steady_clock::now() < restartAt_) return;
+            SPDLOG_DEBUG("RS232 {} restarting after loop failure", config_.portName);
+            const rs232Config config = config_;
+            try
+            {
+                apply(config);
+            }
+            catch (const std::exception& exception)
+            {
+                SPDLOG_DEBUG("RS232 {} restart failed: {}", config_.portName, exception.what());
+                stop();
+                restartPending_ = true;
+                restartAt_ = std::chrono::steady_clock::now() + kRestartDelay;
+            }
+            return;
+        }
+        try
+        {
+            loop_once();
+        }
+        catch (const std::exception& exception)
+        {
+            // Log the first occurrence and any new error text, not every retry.
+            if (lastLoopError_ != exception.what())
+                SPDLOG_ERROR("RS232 {} loop failed: {}; restarting the port in {} s",
+                    config_.portName, exception.what(), kRestartDelay.count());
+            lastLoopError_ = exception.what();
+            stop();
+            restartPending_ = true;
+            restartAt_ = std::chrono::steady_clock::now() + kRestartDelay;
+        }
+    }
+
+    void rs232Runtime::loop_once()
+    {
         if (!running_) return;
         if (config_.mode == rs232Mode::Sniffer)
         {
@@ -140,10 +179,14 @@ namespace core::sensorprocess
             const nlohmann::json payload = nlohmann::json::parse(packet, nullptr, false);
             if (!payload.is_discarded())
             {
-                SPDLOG_INFO("rs232Sensor {} reading {}", config_.portName, payload.dump());
+                SPDLOG_DEBUG("rs232Sensor {} reading {}", config_.portName, payload.dump());
                 protocol_.send_sensor_payload("rs232Sensor", config_.portName, payload);
-                SPDLOG_INFO("rs232Sensor {} forwarded to hub", config_.portName);
                 lastPublishedMeasurementMs_ = measurementTimestamp;
+                if (!lastLoopError_.empty())
+                {
+                    SPDLOG_INFO("RS232 {} delivering readings again", config_.portName);
+                    lastLoopError_.clear();
+                }
                 evaluate_anomalies(extract_dustrak_samples(payload));
             }
         }
@@ -275,8 +318,7 @@ namespace core::sensorprocess
             {"ascii", ascii_text(frame)},
             {"hex", hex}
         };
-        SPDLOG_INFO("rs232Sniffer {} frame size={} hex={}", config_.portName, frame.size(), hex);
+        SPDLOG_DEBUG("rs232Sniffer {} frame size={} hex={}", config_.portName, frame.size(), hex);
         protocol_.send_rs232_sniffer_frame(data);
-        SPDLOG_INFO("rs232Sniffer {} forwarded to hub", config_.portName);
     }
 }

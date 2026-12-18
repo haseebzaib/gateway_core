@@ -1,4 +1,5 @@
 #include "gateway/modules/message_protocol/message_protocol.hpp"
+#include "spdlog/spdlog.h"
 #include <stdexcept>
 #include <chrono>
 
@@ -39,9 +40,7 @@ namespace module::message_protocol
         {
             rx_buffer_.clear();
             nlohmann::json reply = {{"message_type", "nAck"}, {"error", "IPC frame exceeds maximum size"}};
-            std::string output = reply.dump() + '\n';
-            std::lock_guard<std::mutex> lock(tx_mutex_);
-            tx_queue_.emplace_front(output.begin(), output.end());
+            push_tx(reply.dump() + '\n', true);
             return;
         }
 
@@ -91,6 +90,8 @@ namespace module::message_protocol
                 {
                     std::lock_guard<std::mutex> lock(config_mutex_);
                     duplicate = !messageId.empty() && recent_message_id_set_.contains(messageId);
+                    if (!duplicate && config_queue_.size() + payloadKeys.size() > maxConfigQueue)
+                        throw std::runtime_error("gateway_core config queue is full; retry later");
                     if (!duplicate)
                     {
                         for (const std::string& key : payloadKeys)
@@ -116,9 +117,7 @@ namespace module::message_protocol
                         {"correlation_id", messageId},
                         {"status", duplicate ? "duplicate" : "accepted"}
                     };
-                    std::string output = reply.dump() + '\n';
-                    std::lock_guard<std::mutex> lock(tx_mutex_);
-                    tx_queue_.emplace_front(output.begin(), output.end());
+                    push_tx(reply.dump() + '\n', true);
                 }
             }
             catch (const std::exception& exception)
@@ -130,9 +129,7 @@ namespace module::message_protocol
                     {"status", "rejected"},
                     {"error", exception.what()}
                 };
-                std::string output = reply.dump() + '\n';
-                std::lock_guard<std::mutex> lock(tx_mutex_);
-                tx_queue_.emplace_front(output.begin(), output.end());
+                push_tx(reply.dump() + '\n', true);
             }
         }
     }
@@ -178,14 +175,7 @@ namespace module::message_protocol
         };
 
         // newline-delimited so the receiver can frame messages off the stream.
-        std::string out = msg.dump();
-        out.push_back('\n');
-        std::vector<std::uint8_t> bytes(out.begin(), out.end());
-
-        {
-            std::lock_guard<std::mutex> lock(tx_mutex_);
-            tx_queue_.push_back(std::move(bytes));
-        }
+        push_tx(msg.dump() + '\n');
     }
 
     void messageProtocol::send_device_anomaly_data(const std::vector<anomaly_detection::anomalyEvent>& anomalyEvents)
@@ -241,14 +231,7 @@ namespace module::message_protocol
             {"events", std::move(events)}
         };
 
-        std::string out = msg.dump();
-        out.push_back('\n');
-        std::vector<std::uint8_t> bytes(out.begin(), out.end());
-
-        {
-            std::lock_guard<std::mutex> lock(tx_mutex_);
-            tx_queue_.push_back(std::move(bytes));
-        }
+        push_tx(msg.dump() + '\n');
     }
 
     void messageProtocol::send_sensor_anomaly_data(
@@ -309,14 +292,7 @@ namespace module::message_protocol
             {"events", std::move(events)}
         };
 
-        std::string out = msg.dump();
-        out.push_back('\n');
-        std::vector<std::uint8_t> bytes(out.begin(), out.end());
-
-        {
-            std::lock_guard<std::mutex> lock(tx_mutex_);
-            tx_queue_.push_back(std::move(bytes));
-        }
+        push_tx(msg.dump() + '\n');
     }
 
     void messageProtocol::send_rs232_sniffer_frame(const nlohmann::json& data)
@@ -326,10 +302,7 @@ namespace module::message_protocol
             {"message_type", "rs232SnifferFrame"},
             {"data", data}
         };
-        std::string output = message.dump() + '\n';
-        std::vector<std::uint8_t> bytes(output.begin(), output.end());
-        std::lock_guard<std::mutex> lock(tx_mutex_);
-        tx_queue_.push_back(std::move(bytes));
+        push_tx(message.dump() + '\n');
     }
 
     void messageProtocol::send_modbus_samples(
@@ -358,9 +331,7 @@ namespace module::message_protocol
                 {"errors", std::move(failures)}
             }}
         };
-        std::string output = message.dump() + '\n';
-        std::lock_guard<std::mutex> lock(tx_mutex_);
-        tx_queue_.emplace_back(output.begin(), output.end());
+        push_tx(message.dump() + '\n');
     }
 
     void messageProtocol::send_modbus_status(
@@ -374,9 +345,7 @@ namespace module::message_protocol
             {"message_type", "sensorStatus"},
             {"data", {{"source_type", sourceType}, {"source_id", sourceId}, {"status", status}, {"error", error}}}
         };
-        std::string output = message.dump() + '\n';
-        std::lock_guard<std::mutex> lock(tx_mutex_);
-        tx_queue_.emplace_back(output.begin(), output.end());
+        push_tx(message.dump() + '\n');
     }
 
     void messageProtocol::send_sensor_payload(
@@ -397,9 +366,7 @@ namespace module::message_protocol
                 {"payload", payload}
             }}
         };
-        std::string output = message.dump() + '\n';
-        std::lock_guard<std::mutex> lock(tx_mutex_);
-        tx_queue_.emplace_back(output.begin(), output.end());
+        push_tx(message.dump() + '\n');
     }
 
 
@@ -414,8 +381,46 @@ namespace module::message_protocol
 
         auto data = std::move(tx_queue_.front());
         tx_queue_.pop_front();
+        tx_bytes_ -= data.size();
+
+        if (tx_overflowing_ && tx_bytes_ < maxTxQueueBytes / 2)
+        {
+            SPDLOG_INFO("IPC tx backlog draining again; {} oldest message(s) were dropped while it was full", tx_dropped_);
+            tx_overflowing_ = false;
+            tx_dropped_ = 0;
+        }
 
         return data;
+    }
+
+    void messageProtocol::push_tx(const std::string& frame, bool urgent)
+    {
+        std::lock_guard<std::mutex> lock(tx_mutex_);
+        if (urgent)
+            tx_queue_.emplace_front(frame.begin(), frame.end());
+        else
+            tx_queue_.emplace_back(frame.begin(), frame.end());
+        tx_bytes_ += frame.size();
+
+        // Keep the newest data: drop from the old end. Never drop the frame
+        // just queued, so one oversized message cannot empty the queue forever.
+        while (tx_bytes_ > maxTxQueueBytes && tx_queue_.size() > 1)
+        {
+            auto& victim = urgent ? tx_queue_.back() : tx_queue_.front();
+            tx_bytes_ -= victim.size();
+            if (urgent) tx_queue_.pop_back(); else tx_queue_.pop_front();
+            ++tx_dropped_;
+            if (!tx_overflowing_)
+            {
+                SPDLOG_WARN("IPC tx backlog reached {} bytes (hub not reading); dropping oldest messages", maxTxQueueBytes);
+                tx_overflowing_ = true;
+            }
+        }
+    }
+
+    void messageProtocol::reset_rx()
+    {
+        rx_buffer_.clear();
     }
 
     std::uint64_t messageProtocol::next_message_id()

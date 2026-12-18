@@ -105,6 +105,8 @@ namespace module::modbus
 
         bool poll(std::vector<sample>& outSamples);
         [[nodiscard]] const std::vector<readError>& last_errors() const noexcept;
+        // Why the last connect_rtu/connect_tcp failed (empty after success).
+        [[nodiscard]] const std::string& last_connect_error() const noexcept { return lastConnectError_; }
 
         private:
         bool connect_common(int slaveAddress, std::chrono::milliseconds responseTimeout);
@@ -115,6 +117,7 @@ namespace module::modbus
         std::vector<readError> lastErrors_ {};
         std::string endpoint_ {};
         bool connectionLost_ {false};
+        std::string lastConnectError_ {};
     };
 
 }

@@ -18,50 +18,45 @@ namespace module::ipc
         close();
     }
 
-    bool tcpSocket::start_server(std::uint16_t port)
+    bool tcpSocket::start_server(std::uint16_t port, std::string_view bindAddress)
     {
-        SPDLOG_INFO("Starting Server ");
+        SPDLOG_DEBUG("Starting IPC server on {}:{}", bindAddress, port);
         close();
+        lastError_.clear();
 
-        listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
-
-        if (listen_fd_ < 0)
-        {
-            SPDLOG_INFO("IPC socket create failed: {}", std::strerror(errno));
+        const auto fail = [&](std::string message) {
+            lastError_ = std::move(message);
+            SPDLOG_DEBUG("{}", lastError_);
+            close();
+            state_ = state::error;
             return false;
-        }
+        };
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        const std::string address(bindAddress);
+        if (inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1)
+            return fail("IPC bind address is not a valid IPv4 address: " + address);
+
+        listen_fd_ = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (listen_fd_ < 0)
+            return fail(std::string("IPC socket create failed: ") + std::strerror(errno));
 
         int opt = 1;
         setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
-        addr.sin_port = htons(port);
 
         if (bind(listen_fd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0)
-        {
-            SPDLOG_INFO("IPC bind failed on port {}: {}", port, std::strerror(errno));
-            close();
-            return false;
-        }
+            return fail("IPC bind failed on " + address + ":" + std::to_string(port) + ": " + std::strerror(errno));
 
         if (listen(listen_fd_, 1) < 0)
-        {
-            SPDLOG_INFO("IPC listen failed on port {}: {}", port, std::strerror(errno));
-            close();
-            return false;
-        }
+            return fail("IPC listen failed on port " + std::to_string(port) + ": " + std::strerror(errno));
 
         if (!set_non_blocking(listen_fd_))
-        {
-            SPDLOG_INFO("IPC set listen socket non-blocking failed: {}", std::strerror(errno));
-            close();
-            return false;
-        }
+            return fail(std::string("IPC set listen socket non-blocking failed: ") + std::strerror(errno));
 
         state_ = state::listening;
-        SPDLOG_INFO("IPC server listening on 0.0.0.0:{}", port);
-
+        SPDLOG_INFO("IPC server listening on {}:{}", address, port);
         return true;
     }
 
@@ -190,6 +185,14 @@ namespace module::ipc
         return 0;
     }
 
+    std::size_t tcpSocket::pending_tx_bytes() const
+    {
+        std::size_t total = 0;
+        for (const auto &frame : tx_queue_)
+            total += frame.size();
+        return total - tx_offset_;
+    }
+
     bool tcpSocket::is_connected()
     {
         if (state_ == state::connected)
@@ -200,7 +203,7 @@ namespace module::ipc
     }
     void tcpSocket::close()
     {
-        SPDLOG_INFO("Closing connection ");
+        SPDLOG_DEBUG("Closing IPC socket");
         if (socket_fd_ >= 0)
         {
             ::close(socket_fd_);
@@ -314,7 +317,7 @@ namespace module::ipc
                     return;
                 }
 
-                SPDLOG_INFO("Rx recived {}", std::string_view(reinterpret_cast<char *>(buffer), n));
+                SPDLOG_TRACE("IPC rx {} bytes: {}", n, std::string_view(reinterpret_cast<char *>(buffer), static_cast<std::size_t>(n)));
             }
             else if (n == 0)
             {
@@ -342,7 +345,7 @@ namespace module::ipc
             if (n > 0)
             {
                 tx_offset_ += static_cast<std::size_t>(n);
-                SPDLOG_INFO("tx sent {} bytes", n);
+                SPDLOG_TRACE("IPC tx sent {} bytes", n);
                 if (tx_offset_ == front.size())
                 {
                     tx_queue_.pop_front();

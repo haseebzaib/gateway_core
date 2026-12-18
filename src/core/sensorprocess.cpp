@@ -3,6 +3,7 @@
 #include "gateway/core/rs232_runtime.hpp"
 #include "gateway/core/modbus_runtime.hpp"
 #include "gateway/core/sensor_config.hpp"
+#include "gateway/core/runtime_health.hpp"
 #include "spdlog/spdlog.h"
 #include <array>
 #include <chrono>
@@ -202,6 +203,7 @@ namespace core::sensorprocess
 
         while (true)
         {
+            core::health::beat(core::health::worker::sensor);
             while (auto message = core::interprocess::messageProtocol_.get_next_config())
             {
                 try

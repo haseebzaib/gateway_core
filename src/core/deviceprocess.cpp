@@ -1,5 +1,6 @@
 #include "gateway/core/deviceprocess.hpp"
 #include "gateway/core/interprocess.hpp"
+#include "gateway/core/runtime_health.hpp"
 #include "gateway/modules/message_protocol/message_protocol.hpp"
 #include "gateway/modules/anomaly_detection/detector.hpp"
 #include "gateway/modules/anomaly_detection/delta_detector.hpp"
@@ -614,7 +615,10 @@ namespace core::deviceprocess
 
                 for (const anomaly_detection::anomalyEvent &event : anomalyEvents)
                 {
-                    SPDLOG_WARN(
+                    // Detectors re-fire every second while a condition holds;
+                    // the hub records the episode, so keep this out of the
+                    // persistent journal unless debugging.
+                    SPDLOG_DEBUG(
                         "Device anomaly event detector={} severity={} metric={} value={} timestamp_ms={} message={}",
                         event.detectorName,
                         severity_text(event.severity_),
@@ -822,86 +826,98 @@ namespace core::deviceprocess
         int cycle = 0;
 
         init_anomaly_detectors();
+        core::health::failureLog sampleLog("device metrics sample");
 
         while (1)
         {
+            core::health::beat(core::health::worker::device);
             std::this_thread::sleep_for(std::chrono::milliseconds(kSampleIntervalMs));
-
-            std::vector<CpuTime> cur = read_cpu_times();
-
-            deviceMetrics m{};
-            m.timestamp_ms = static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::system_clock::now().time_since_epoch())
-                    .count());
-
-            // --- cpu usage: aggregate (index 0) + per core (1..N) ---
-            if (!cur.empty() && cur.size() == prev.size())
+            try
             {
-                m.cpuUsage = cpu_usage_pct(prev[0], cur[0]);
-                m.coreCount = static_cast<std::uint8_t>(cur.size() - 1);
-                m.perCoreUsage.reserve(m.coreCount);
-                for (std::size_t i = 1; i < cur.size(); ++i)
-                    m.perCoreUsage.push_back(cpu_usage_pct(prev[i], cur[i]));
+
+                std::vector<CpuTime> cur = read_cpu_times();
+
+                deviceMetrics m{};
+                m.timestamp_ms = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count());
+
+                // --- cpu usage: aggregate (index 0) + per core (1..N) ---
+                if (!cur.empty() && cur.size() == prev.size())
+                {
+                    m.cpuUsage = cpu_usage_pct(prev[0], cur[0]);
+                    m.coreCount = static_cast<std::uint8_t>(cur.size() - 1);
+                    m.perCoreUsage.reserve(m.coreCount);
+                    for (std::size_t i = 1; i < cur.size(); ++i)
+                        m.perCoreUsage.push_back(cpu_usage_pct(prev[i], cur[i]));
+                }
+                prev = std::move(cur);
+
+                m.cpuTemp = read_temp_c();
+
+                // current clock for each core (same path pattern per cpuN)
+                m.perCoreFreqMhz.reserve(m.coreCount);
+                for (unsigned i = 0; i < m.coreCount; ++i)
+                    m.perCoreFreqMhz.push_back(read_freq_mhz(i));
+
+                double load[3] = {0, 0, 0};
+                if (getloadavg(load, 3) == 3)
+                {
+                    m.loadAvg1m = static_cast<float>(load[0]);
+                    m.loadAvg5m = static_cast<float>(load[1]);
+                    m.loadAvg15m = static_cast<float>(load[2]);
+                }
+
+                m.throttleFlags = read_throttle_flags();
+
+                read_mem(m);
+                read_storage(m);
+
+                // eMMC life barely moves (months); refresh it occasionally only.
+                if (++cycle >= kEmmcLifeEveryN)
+                {
+                    cachedEmmcLife = read_emmc_life();
+                    cycle = 0;
+                }
+                m.emmcLifeUsed = cachedEmmcLife;
+
+                m.uptimeSec = read_uptime_sec();
+
+                // build "c0=12.3 c1=5.0 ..." for the per-core usage column
+                std::string perCore;
+                for (std::size_t i = 0; i < m.perCoreUsage.size(); ++i)
+                    perCore += fmt::format("c{}={:.1f} ", i, m.perCoreUsage[i]);
+
+                // build "c0=1500 c1=600 ..." MHz for the per-core freq column
+                std::string perFreq;
+                for (std::size_t i = 0; i < m.perCoreFreqMhz.size(); ++i)
+                    perFreq += fmt::format("c{}={} ", i, m.perCoreFreqMhz[i]);
+
+                SPDLOG_DEBUG(
+                    "deviceMetrics ts={} cpu={:.1f}% cores={} [{}] temp={:.1f}C "
+                    "freqMHz=[{}] load={:.2f}/{:.2f}/{:.2f} throttle=0x{:X} "
+                    "ram={:.0f}/{:.0f}MB swap={:.0f}MB disk={:.1f}% "
+                    "emmc={:.0f}/{:.0f}MB life={}% up={}s",
+                    m.timestamp_ms, m.cpuUsage, static_cast<unsigned>(m.coreCount), perCore,
+                    m.cpuTemp, perFreq, m.loadAvg1m, m.loadAvg5m, m.loadAvg15m,
+                    static_cast<unsigned>(m.throttleFlags), m.ramUsedMb, m.ramTotalMb, m.swapUsedMb,
+                    m.diskUsedPct, m.emmcUsedMb, m.emmcTotalMb, static_cast<unsigned>(m.emmcLifeUsed),
+                    m.uptimeSec);
+
+                core::interprocess::messageProtocol_.send_device_data(m);
+
+
+                make_device_metric_snapshot(m);
+                run_anomaly_detectors();
+                sampleLog.ok();
             }
-            prev = std::move(cur);
-
-            m.cpuTemp = read_temp_c();
-
-            // current clock for each core (same path pattern per cpuN)
-            m.perCoreFreqMhz.reserve(m.coreCount);
-            for (unsigned i = 0; i < m.coreCount; ++i)
-                m.perCoreFreqMhz.push_back(read_freq_mhz(i));
-
-            double load[3] = {0, 0, 0};
-            if (getloadavg(load, 3) == 3)
+            catch (const std::exception& exception)
             {
-                m.loadAvg1m = static_cast<float>(load[0]);
-                m.loadAvg5m = static_cast<float>(load[1]);
-                m.loadAvg15m = static_cast<float>(load[2]);
+                // One bad read (odd /proc content, allocation failure) must
+                // not take the whole gateway down; try again next second.
+                sampleLog.failed(exception.what());
             }
-
-            m.throttleFlags = read_throttle_flags();
-
-            read_mem(m);
-            read_storage(m);
-
-            // eMMC life barely moves (months); refresh it occasionally only.
-            if (++cycle >= kEmmcLifeEveryN)
-            {
-                cachedEmmcLife = read_emmc_life();
-                cycle = 0;
-            }
-            m.emmcLifeUsed = cachedEmmcLife;
-
-            m.uptimeSec = read_uptime_sec();
-
-            // build "c0=12.3 c1=5.0 ..." for the per-core usage column
-            std::string perCore;
-            for (std::size_t i = 0; i < m.perCoreUsage.size(); ++i)
-                perCore += fmt::format("c{}={:.1f} ", i, m.perCoreUsage[i]);
-
-            // build "c0=1500 c1=600 ..." MHz for the per-core freq column
-            std::string perFreq;
-            for (std::size_t i = 0; i < m.perCoreFreqMhz.size(); ++i)
-                perFreq += fmt::format("c{}={} ", i, m.perCoreFreqMhz[i]);
-
-            SPDLOG_INFO(
-                "deviceMetrics ts={} cpu={:.1f}% cores={} [{}] temp={:.1f}C "
-                "freqMHz=[{}] load={:.2f}/{:.2f}/{:.2f} throttle=0x{:X} "
-                "ram={:.0f}/{:.0f}MB swap={:.0f}MB disk={:.1f}% "
-                "emmc={:.0f}/{:.0f}MB life={}% up={}s",
-                m.timestamp_ms, m.cpuUsage, static_cast<unsigned>(m.coreCount), perCore,
-                m.cpuTemp, perFreq, m.loadAvg1m, m.loadAvg5m, m.loadAvg15m,
-                static_cast<unsigned>(m.throttleFlags), m.ramUsedMb, m.ramTotalMb, m.swapUsedMb,
-                m.diskUsedPct, m.emmcUsedMb, m.emmcTotalMb, static_cast<unsigned>(m.emmcLifeUsed),
-                m.uptimeSec);
-
-            core::interprocess::messageProtocol_.send_device_data(m);
-
-
-            make_device_metric_snapshot(m);
-            run_anomaly_detectors();
         }
     }
 

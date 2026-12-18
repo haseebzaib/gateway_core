@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace core::sensorprocess
@@ -27,6 +28,7 @@ namespace core::sensorprocess
         void apply_anomaly_rules(const nlohmann::json& payload);
 
     private:
+        void loop_once();
         void loop_sniffer();
         void process_sniffer_buffer(bool idleExpired);
         void emit_frame(std::vector<std::uint8_t> frame);
@@ -40,6 +42,12 @@ namespace core::sensorprocess
         std::chrono::steady_clock::time_point lastByteAt_ {};
         bool running_ {false};
         std::int64_t lastPublishedMeasurementMs_ {0};
+        // Set when the port loop threw: the port is stopped and reopened from
+        // the same config after a back-off, instead of the exception killing
+        // the whole process (or reopening the port 200 times a second).
+        std::chrono::steady_clock::time_point restartAt_ {};
+        bool restartPending_ {false};
+        std::string lastLoopError_ {};
 
         std::mutex anomalyMutex_ {};
         std::vector<std::unique_ptr<anomaly_detection::baseDetector>> anomalyDetectors_ {};

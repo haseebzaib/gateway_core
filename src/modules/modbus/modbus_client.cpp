@@ -125,7 +125,8 @@ namespace module::modbus
 
         if (!context_)
         {
-            SPDLOG_ERROR("Failed to create Modbus RTU context endpoint={}", config.devicePath);
+            lastConnectError_ = "cannot create Modbus RTU context for " + config.devicePath;
+            SPDLOG_DEBUG("{}", lastConnectError_);
             return false;
         }
 
@@ -141,7 +142,8 @@ namespace module::modbus
         context_ = modbus_new_tcp(config.ip.c_str(), config.port);
         if (!context_)
         {
-            SPDLOG_ERROR("Failed to create Modbus TCP context endpoint={}:{}", config.ip, config.port);
+            lastConnectError_ = "cannot create Modbus TCP context for " + config.ip + ":" + std::to_string(config.port);
+            SPDLOG_DEBUG("{}", lastConnectError_);
             return false;
         }
 
@@ -149,7 +151,7 @@ namespace module::modbus
         endpoint_ = config.ip + ":" + std::to_string(config.port);
         if (!config.interface.empty())
         {
-            SPDLOG_INFO(
+            SPDLOG_DEBUG(
                 "Modbus TCP connection {} configured for interface {}; OS routing selects the outbound device",
                 endpoint_,
                 config.interface);
@@ -192,7 +194,8 @@ namespace module::modbus
 
         if (modbus_set_slave(context_, slaveAddress) == -1)
         {
-            SPDLOG_ERROR("Failed to set Modbus unit/slave id endpoint={} id={} error={}", endpoint_, slaveAddress, modbus_strerror(errno));
+            lastConnectError_ = "cannot set unit id " + std::to_string(slaveAddress) + " on " + endpoint_ + ": " + modbus_strerror(errno);
+            SPDLOG_DEBUG("{}", lastConnectError_);
             disconnect();
             return false;
         }
@@ -201,12 +204,14 @@ namespace module::modbus
 
         if (modbus_connect(context_) == -1)
         {
-            SPDLOG_ERROR("Failed to connect Modbus endpoint={} error={}", endpoint_, modbus_strerror(errno));
+            lastConnectError_ = "cannot connect to " + endpoint_ + ": " + modbus_strerror(errno);
+            SPDLOG_DEBUG("{}", lastConnectError_);
             disconnect();
             return false;
         }
 
-        SPDLOG_INFO("Connected Modbus endpoint={} registers={}", endpoint_, registers_.size());
+        SPDLOG_DEBUG("Connected Modbus endpoint={} registers={}", endpoint_, registers_.size());
+        lastConnectError_.clear();
         connectionLost_ = false;
         return true;
     }
@@ -219,7 +224,7 @@ namespace module::modbus
 
         if (!context_)
         {
-            SPDLOG_ERROR("Modbus poll failed: no active context");
+            SPDLOG_DEBUG("Modbus poll failed: no active context");
             lastErrors_.push_back({
                 .name = "connection",
                 .message = "Modbus poll failed: no active context",
@@ -285,7 +290,7 @@ namespace module::modbus
         {
             const int error = errno;
             const std::string errorMessage = modbus_strerror(error);
-            SPDLOG_WARN(
+            SPDLOG_DEBUG(
                 "Modbus register read failed endpoint={} name={} address={} normalized={} count={} error={}",
                 endpoint_,
                 config.name,

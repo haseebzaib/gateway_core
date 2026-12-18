@@ -143,14 +143,30 @@ namespace module::message_protocol
 
     std::optional<std::vector<std::uint8_t>> get_next_tx();
 
+    // Drops any partially received frame. Call when the hub connection goes
+    // away so the tail of an old frame is never glued onto the next one.
+    void reset_rx();
+
+    // Upper bound on queued outgoing data. Producers (device metrics every
+    // second, every sensor poll) keep producing while the hub is down or not
+    // reading; past this the OLDEST messages are dropped so memory stays
+    // bounded on a unit that runs for years. The hub keeps the durable copy.
+    static constexpr std::size_t maxTxQueueBytes = 4 * 1024 * 1024;
+    // Configuration frames waiting for the sensor thread. Far above anything
+    // the hub sends in normal use; beyond it a frame is NACKed, not queued.
+    static constexpr std::size_t maxConfigQueue = 64;
+
   private:
     std::uint64_t next_message_id();
+    // urgent = ACK/NACK replies, which jump ahead of queued telemetry.
+    void push_tx(const std::string& frame, bool urgent = false);
 
     std::mutex tx_mutex_;
     std::mutex config_mutex_;
     std::deque<std::vector<std::uint8_t>> tx_queue_;
-    std::queue<std::vector<std::uint8_t>> rx_queue_;
-    std::queue<std::vector<std::uint8_t>> ack_required_queue_;
+    std::size_t tx_bytes_ {0};
+    std::uint64_t tx_dropped_ {0};
+    bool tx_overflowing_ {false};
     std::queue<configMessage> config_queue_;
     std::deque<std::string> recent_message_ids_;
     std::unordered_set<std::string> recent_message_id_set_;
